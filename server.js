@@ -20,7 +20,7 @@ try {
 try {
   const fs = require('fs')
   const socketSrc = fs.readFileSync(require.resolve('@whiskeysockets/baileys/lib/Socket/socket.js'), 'utf8')
-  const noncePatched = socketSrc.includes("content: Buffer.alloc(1)")
+  const noncePatched = socketSrc.includes("content: '0'")
   const branchPatched = socketSrc.includes("!!creds.pairingCode && !creds.registered")
   const msgSrc = fs.readFileSync(require.resolve('@whiskeysockets/baileys/lib/Socket/messages-recv.js'), 'utf8')
   const stagePatched = msgSrc.includes("stage !== 'primary_hello'")
@@ -532,7 +532,10 @@ const server = http.createServer(async (req, res) => {
       if (!payload.number || (typeof payload.number !== 'string' && typeof payload.number !== 'number')) {
         throw new Error('Nomor WhatsApp wajib diisi.')
       }
-      const result = await requestPairing(payload.number)
+      const result = await requestPairing(
+        payload.number,
+        payload.platform ? { platform: payload.platform } : undefined
+      )
       return send(res, 200, JSON.stringify({ success: true, code: result.code, number: result.number }))
     } catch (err) {
       console.error('❌ Pairing API:', maskText(err?.message || err))

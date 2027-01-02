@@ -37,11 +37,13 @@ const checkMode = process.argv.includes('--check');
 
 const patches = [
   {
-    name: 'nonce: Buffer.alloc(1) (socket.js)',
+    // Current Baileys (7.x rc18) and upstream 6.7.24 send the literal '0'
+    // nonce. Keep already-patched installs aligned with that reference.
+    name: 'nonce: canonical "0" (socket.js)',
     file: path.join(LIB, 'Socket', 'socket.js'),
-    from: "                            content: '0'\n",
-    to: "                            content: Buffer.alloc(1)\n",
-    already: "                            content: Buffer.alloc(1)\n",
+    from: "                            content: Buffer.alloc(1)\n",
+    to: "                            content: '0'\n",
+    already: "                            content: '0'\n",
   },
   {
     name: 'validateConnection: registration path when pairingCode && !registered (socket.js)',
@@ -70,6 +72,53 @@ const patches = [
     from: "        platform: platformNode?.attrs.name\n",
     to: "        platform: platformNode?.attrs.name,\n        registered: true\n",
     already: "        platform: platformNode?.attrs.name,\n        registered: true\n",
+  },
+  // WA 7.x rc14/rc18 store the account LID returned in pair-success and key
+  // the new Signal identity by LID (fallback PN). Without this, fresh sessions
+  // land in a 516 -> 401 cco reconnect loop even though old backup creds work.
+  {
+    name: 'configureSuccessfulPairing: read account LID (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "    const jid = deviceNode.attrs.jid;\n",
+    to: "    // PECADO PATCH (pair-lid): keep the account LID returned on pair-success.\n" +
+        "    const jid = deviceNode.attrs.jid;\n" +
+        "    const lid = deviceNode.attrs.lid;\n",
+    already: "const lid = deviceNode.attrs.lid;",
+  },
+  {
+    name: 'configureSuccessfulPairing: Signal identity from LID (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "    const identity = createSignalIdentity(jid, accountSignatureKey);\n",
+    to: "    // PECADO PATCH (pair-lid): WA 7.x keys the identity by LID, fallback PN.\n" +
+        "    const identity = createSignalIdentity(lid || jid, accountSignatureKey);\n",
+    already: "createSignalIdentity(lid || jid, accountSignatureKey)",
+  },
+  {
+    name: 'configureSuccessfulPairing: persist me.lid (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "        me: { id: jid, name: bizName },\n",
+    to: "        // PECADO PATCH (pair-lid): persist account LID in creds.\n" +
+        "        me: { id: jid, name: bizName, lid },\n",
+    already: "me: { id: jid, name: bizName, lid }",
+  },
+  {
+    name: 'generateLoginNode: passive + lidDbMigrated (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "        ...getClientPayload(config),\n" +
+        "        passive: false,\n" +
+        "        pull: true,\n" +
+        "        username: +user,\n" +
+        "        device: device\n" +
+        "    };\n",
+    to: "        ...getClientPayload(config),\n" +
+        "        // PECADO PATCH (login-payload): align fresh-session login with WA 7.x.\n" +
+        "        passive: true,\n" +
+        "        pull: true,\n" +
+        "        username: +user,\n" +
+        "        device: device,\n" +
+        "        lidDbMigrated: false\n" +
+        "    };\n",
+    already: "lidDbMigrated: false",
   },
   {
     name: 'defaultQueryTimeoutMs: 5 menit (Defaults/index.js)',
@@ -240,6 +289,38 @@ const patches = [
     already: 'PECADO PATCH (android-companion-ua)',
   },
   {
+    name: 'android business companion: SMB_ANDROID platform (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "    // PECADO PATCH (android-companion-ua): identify as Android phone for view-once fanout.\n" +
+        "    const isAndroid = String(config.browser[1] || '').toLocaleLowerCase().includes('android');\n" +
+        "    return {\n" +
+        "        appVersion: {\n" +
+        "            primary: config.version[0],\n" +
+        "            secondary: config.version[1],\n" +
+        "            tertiary: config.version[2]\n" +
+        "        },\n" +
+        "        platform: isAndroid\n" +
+        "            ? proto.ClientPayload.UserAgent.Platform.ANDROID\n" +
+        "            : proto.ClientPayload.UserAgent.Platform.WEB,\n",
+    to: "    // PECADO PATCH (android-companion-ua): identify as Android phone for view-once fanout.\n" +
+        "    const browserPlatform = String(config.browser[1] || '').toLocaleLowerCase();\n" +
+        "    const isAndroid = browserPlatform.includes('android');\n" +
+        "    const isAndroidBusiness = browserPlatform.includes('androidbusiness');\n" +
+        "    return {\n" +
+        "        appVersion: {\n" +
+        "            primary: config.version[0],\n" +
+        "            secondary: config.version[1],\n" +
+        "            tertiary: config.version[2]\n" +
+        "        },\n" +
+        "        // PECADO PATCH (android-companion-ua-business): Business primaries require SMB_ANDROID.\n" +
+        "        platform: isAndroidBusiness\n" +
+        "            ? proto.ClientPayload.UserAgent.Platform.SMB_ANDROID\n" +
+        "            : isAndroid\n" +
+        "                ? proto.ClientPayload.UserAgent.Platform.ANDROID\n" +
+        "                : proto.ClientPayload.UserAgent.Platform.WEB,\n",
+    already: 'PECADO PATCH (android-companion-ua-business)',
+  },
+  {
     name: 'android companion: omit webInfo payload (validate-connection.js)',
     file: path.join(LIB, 'Utils', 'validate-connection.js'),
     from: "    payload.webInfo = getWebInfo(config);\n    return payload;\n",
@@ -249,6 +330,21 @@ const patches = [
         "    }\n" +
         "    return payload;\n",
     already: 'PECADO PATCH (android-companion-webinfo)',
+  },
+  {
+    name: 'android business companion: keep webInfo payload (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "    // PECADO PATCH (android-companion-webinfo): Android companions do not send webInfo.\n" +
+        "    if (!String(config.browser[1] || '').toLocaleLowerCase().includes('android')) {\n" +
+        "        payload.webInfo = getWebInfo(config);\n" +
+        "    }\n",
+    to: "    // PECADO PATCH (android-companion-webinfo): Android companions do not send webInfo.\n" +
+        "    // PECADO PATCH (android-companion-webinfo-business): Business SMB_ANDROID must keep webInfo.\n" +
+        "    const browserPlatform = String(config.browser[1] || '').toLocaleLowerCase();\n" +
+        "    if (!browserPlatform.includes('android') || browserPlatform.includes('androidbusiness')) {\n" +
+        "        payload.webInfo = getWebInfo(config);\n" +
+        "    }\n",
+    already: 'PECADO PATCH (android-companion-webinfo-business)',
   },
   {
     name: 'android companion: DeviceProps platformType ANDROID_PHONE (validate-connection.js)',
@@ -268,6 +364,20 @@ const patches = [
         "        proto.DeviceProps.PlatformType.DESKTOP);\n" +
         "};\n",
     already: 'PECADO PATCH (android-companion-platform)',
+  },
+  {
+    name: 'android business companion: DeviceProps platformType ANDROID_PHONE (validate-connection.js)',
+    file: path.join(LIB, 'Utils', 'validate-connection.js'),
+    from: "    // PECADO PATCH (android-companion-platform): enum has ANDROID_PHONE, not ANDROID.\n" +
+        "    if (platformType === 'ANDROID') {\n" +
+        "        return proto.DeviceProps.PlatformType.ANDROID_PHONE;\n" +
+        "    }\n",
+    to: "    // PECADO PATCH (android-companion-platform): enum has ANDROID_PHONE, not ANDROID.\n" +
+        "    // PECADO PATCH (android-companion-platform-business): map Business marker too.\n" +
+        "    if (platformType === 'ANDROID' || platformType === 'ANDROIDBUSINESS') {\n" +
+        "        return proto.DeviceProps.PlatformType.ANDROID_PHONE;\n" +
+        "    }\n",
+    already: "platformType === 'ANDROIDBUSINESS'",
   },
   {
     name: 'android companion: DeviceProps app version (validate-connection.js)',
@@ -301,6 +411,74 @@ const patches = [
         "                                ? `${browser[0]} (${browser[1]})`\n" +
         "                                : `${browser[1]} (${browser[0]})`\n",
     already: 'PECADO PATCH (android-companion-pairing)',
+  },
+  {
+    name: 'android business companion: canonical pairing display (socket.js)',
+    file: path.join(LIB, 'Socket', 'socket.js'),
+    from: "                            tag: 'companion_platform_display',\n" +
+        "                            attrs: {},\n" +
+        "                            content: String(browser[1] || '').toLocaleLowerCase().includes('android')\n" +
+        "                                ? `${browser[0]} (${browser[1]})`\n" +
+        "                                : `${browser[1]} (${browser[0]})`\n",
+    to: "                            tag: 'companion_platform_display',\n" +
+        "                            attrs: {},\n" +
+        "                            // PECADO PATCH (android-companion-pairing-business): canonical display for Android/Business.\n" +
+        "                            content: String(browser[1] || '').toLocaleLowerCase().includes('android')\n" +
+        "                                ? `${browser[0]} (${String(browser[1] || '').toLocaleLowerCase().includes('androidbusiness') ? 'Android' : browser[1]})`\n" +
+        "                                : `${browser[1]} (${browser[0]})`\n",
+    already: 'PECADO PATCH (android-companion-pairing-business)',
+  },
+  // ws.open fires before the async Noise HKDF init completes. Sending the
+  // companion_hello IQ during that window can be ignored/rejected by WhatsApp.
+  // Wait for finishInit() before exposing requestPairingCode.
+  {
+    name: 'pairing handshake: connectionReady promise (socket.js)',
+    file: path.join(LIB, 'Socket', 'socket.js'),
+    from: "    let closed = false;\n",
+    to: "    let closed = false;\n" +
+        "    // PECADO PATCH (pairing-handshake-ready): resolve after the Noise handshake.\n" +
+        "    let resolveConnectionReady;\n" +
+        "    let rejectConnectionReady;\n" +
+        "    const connectionReady = new Promise((resolve, reject) => {\n" +
+        "        resolveConnectionReady = resolve;\n" +
+        "        rejectConnectionReady = reject;\n" +
+        "    });\n" +
+        "    connectionReady.catch(() => { });\n",
+    already: 'const connectionReady = new Promise(',
+  },
+  {
+    name: 'pairing handshake: await finishInit and resolve ready (socket.js)',
+    file: path.join(LIB, 'Socket', 'socket.js'),
+    from: "        noise.finishInit();\n        startKeepAliveRequest();\n",
+    to: "        // PECADO PATCH (pairing-handshake-ready): await HKDF init before sending any IQ.\n" +
+        "        await noise.finishInit();\n" +
+        "        resolveConnectionReady?.();\n" +
+        "        resolveConnectionReady = undefined;\n" +
+        "        rejectConnectionReady = undefined;\n" +
+        "        startKeepAliveRequest();\n",
+    already: 'await noise.finishInit();',
+  },
+  {
+    name: 'pairing handshake: reject ready on close (socket.js)',
+    file: path.join(LIB, 'Socket', 'socket.js'),
+    from: "        closed = true;\n",
+    to: "        closed = true;\n" +
+        "        // PECADO PATCH (pairing-handshake-ready): fail fast if socket closes before handshake.\n" +
+        "        rejectConnectionReady?.(error || new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }));\n" +
+        "        rejectConnectionReady = undefined;\n" +
+        "        resolveConnectionReady = undefined;\n",
+    already: 'rejectConnectionReady?.(error',
+  },
+  {
+    name: 'pairing handshake: requestPairingCode awaits ready (socket.js)',
+    file: path.join(LIB, 'Socket', 'socket.js'),
+    from: "    const requestPairingCode = async (phoneNumber, customPairingCode) => {\n" +
+        "        const pairingCode = customPairingCode ?? bytesToCrockford(randomBytes(5));\n",
+    to: "    const requestPairingCode = async (phoneNumber, customPairingCode) => {\n" +
+        "        // PECADO PATCH (pairing-handshake-ready): wait for Noise handshake before companion_hello.\n" +
+        "        await connectionReady;\n" +
+        "        const pairingCode = customPairingCode ?? bytesToCrockford(randomBytes(5));\n",
+    already: 'await connectionReady;',
   },
   {
     name: 'ws close: preserve raw close code/reason for 428 diagnostics (socket.js)',

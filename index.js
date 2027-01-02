@@ -12,11 +12,12 @@ const Browsers = baileys.Browsers || {
   ubuntu: (name = 'Chrome') => ['Ubuntu', name, '22.04.4'],
   androidPhone: (name = 'Chrome') => [name, 'Android', '15']
 }
+const pairingPlatform = require('./lib/pairing-platform.js')
 // WhatsApp only fans view-once payloads to companions registered as an Android
 // phone; browser-first tuple matches the patched androidPhone behavior.
-const SESSION_BROWSER = typeof Browsers.androidPhone === 'function'
-  ? Browsers.androidPhone('Chrome')
-  : ['Chrome', 'Android', '15']
+// Business primaries use the SMB Android marker instead (see patch-baileys).
+const SESSION_BROWSER = pairingPlatform.browsersForPlatform('personal', Browsers)
+const BUSINESS_SESSION_BROWSER = pairingPlatform.browsersForPlatform('business', Browsers)
 const pino = require('pino')
 const { Boom } = require('@hapi/boom')
 const { smsg, makeWASocket: makeWASocketSimple } = require('./lib/msg.js')
@@ -560,6 +561,37 @@ function getSessionPath(number) {
   return path.join(AUTH_ROOT, number)
 }
 
+// Re-pairing a Business number after logout/delete starts from an empty auth
+// folder, but the quarantined creds still record platform=smba/smbi. Read the
+// newest quarantined folder for this number so the SMB companion is reused.
+async function platformFromQuarantinedAuth(number) {
+  const trashRoot = path.join(AUTH_ROOT, '.trash')
+  let entries
+  try {
+    entries = await fs.promises.readdir(trashRoot, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const matches = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(`${number}-`)) continue
+    try {
+      const full = path.join(trashRoot, entry.name)
+      const st = await fs.promises.stat(full)
+      matches.push({ full, mtimeMs: st.mtimeMs })
+    } catch { }
+  }
+  matches.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (const item of matches.slice(0, 10)) {
+    try {
+      const raw = await fs.promises.readFile(path.join(item.full, 'creds.json'), 'utf8')
+      const platform = pairingPlatform.platformFromCreds(JSON.parse(raw))
+      if (platform) return platform
+    } catch { }
+  }
+  return null
+}
+
 function setPairingStatus(number, status, message = '', reason = '') {
   number = cleanNumber(number)
   pairingStatusMap.set(number, {
@@ -755,7 +787,12 @@ async function reconnectSession(number) {
   sessionStarts.delete(number)
   reconnectScheduler.cancel(number)
 
-  return await startSession(number, { reconnectAttempts: 0, outageStartedAt: 0, slowRetry: false })
+  return await startSession(number, {
+    reconnectAttempts: 0,
+    outageStartedAt: 0,
+    slowRetry: false,
+    platform: old?.platform
+  })
 }
 
 async function removeSession(number, reason = 'unknown') {
@@ -821,6 +858,9 @@ async function _startSession(number, options = {}) {
     return await useMultiFileAuthState(authPath)
   })
 
+  const platform = pairingPlatform.resolveSessionPlatform(number, options, state.creds)
+  const browser = platform === pairingPlatform.PLATFORM_BUSINESS ? BUSINESS_SESSION_BROWSER : SESSION_BROWSER
+
   const session = {
     number,
     socketId: crypto.randomBytes(4).toString('hex'),
@@ -828,6 +868,8 @@ async function _startSession(number, options = {}) {
     conn: null,
     state,
     saveCreds,
+    platform,
+    browser,
     connected: false,
     connectedAt: 0, // Hanya diisi saat socket WhatsApp benar-benar 'open'
     reconnectTimeout: null,
@@ -860,7 +902,7 @@ async function _startSession(number, options = {}) {
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
     qrTimeout: 300000, // 5 menit: cegah Baileys membunuh soket pairing di detik 80 akibat QR refs habis (408)
-    browser: SESSION_BROWSER,
+    browser,
     auth: state,
     markOnlineOnConnect: false,
     syncFullHistory: false,
@@ -1555,6 +1597,7 @@ async function runReconnect(number, session, options = {}) {
     const newSession = await startSession(number, {
       pendingPairing: keepPendingPairing,
       pairedAt: session.pairedAt,
+      platform: session.platform,
       reconnectAttempts: nextAttempt,
       outageStartedAt,
       slowRetry
@@ -1628,7 +1671,7 @@ function waitForPairingCode(session, number, timeoutMs) {
   })
 }
 
-async function requestPairing(phoneNumber) {
+async function requestPairing(phoneNumber, options = {}) {
   const number = cleanNumber(phoneNumber)
   if (!isValidNumber(number)) {
     throw pairingError('INVALID_NUMBER', 'Nomor WhatsApp tidak valid. Gunakan format internasional, misalnya 628xxxxxxxxxx.')
@@ -1658,6 +1701,14 @@ async function requestPairing(phoneNumber) {
         )
       }
 
+      const pairingPlatformName = pairingPlatform.resolvePairingPlatform(number, {
+        platform: options?.platform,
+        creds,
+        session: existing,
+        quarantinedPlatform: await platformFromQuarantinedAuth(number)
+      })
+      console.log(`📱 [Pairing] Profil perangkat ${maskNumber(number)}: ${pairingPlatformName === pairingPlatform.PLATFORM_BUSINESS ? 'WhatsApp Business (SMB Android)' : 'WhatsApp (Android)'}.`)
+
       // Only non-registered leftovers are cleaned, serialized per number.
       if (existing) {
         console.log(`🧹 [Pairing] Membersihkan sesi belum-tertaut dari memory (${maskNumber(number)}).`)
@@ -1685,7 +1736,7 @@ async function requestPairing(phoneNumber) {
       let attempt = 0
       while (true) {
         attempt++
-        session = await startSession(number, { pendingPairing: true })
+        session = await startSession(number, { pendingPairing: true, platform: pairingPlatformName })
         session.pairingStage = 'socket_ready_wait'
 
         let socketReady = false

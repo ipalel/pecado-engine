@@ -851,9 +851,21 @@ async function main() {
     assert.ok(src.includes('PECADO PATCH (android-companion-platform)'), 'ANDROID_PHONE platform patch missing')
     assert.ok(src.includes('PECADO PATCH (android-companion-reg)'), 'Android registration version patch missing')
     assert.ok(src.includes('PECADO PATCH (android-companion-pairing)'), 'Android pairing display patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-ua-business)'), 'Business SMB_ANDROID UserAgent patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-webinfo-business)'), 'Business webInfo patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-platform-business)'), 'Business ANDROID_PHONE platform patch missing')
+    assert.ok(src.includes('PECADO PATCH (android-companion-pairing-business)'), 'Business pairing display patch missing')
+    assert.ok(src.includes('PECADO PATCH (pair-lid)'), 'pair-success LID patch missing')
+    assert.ok(src.includes('PECADO PATCH (login-payload)'), 'login payload alignment patch missing')
+    assert.ok(src.includes('PECADO PATCH (pairing-handshake-ready)'), 'pairing handshake readiness patch missing')
     const indexSrc = read('index.js')
     assert.ok(indexSrc.includes("androidPhone: (name = 'Chrome') => [name, 'Android', '15']"), 'fallback androidPhone preset missing')
-    assert.ok(indexSrc.includes('browser: SESSION_BROWSER'), 'socket must use the Android companion browser')
+    assert.ok(indexSrc.includes("require('./lib/pairing-platform.js')"), 'index must load pairing platform selection')
+    assert.ok(indexSrc.includes('browser,'), 'socket must use the per-session companion browser')
+    assert.ok(indexSrc.includes('BUSINESS_SESSION_BROWSER'), 'Business companion browser preset missing')
+    assert.ok(indexSrc.includes('platform: session.platform'), 'reconnect must preserve session platform')
+    assert.ok(indexSrc.includes('platformFromQuarantinedAuth'), 're-pairing should reuse quarantined Business platform')
+    assert.ok(read('server.js').includes('payload.platform'), 'pairing API should accept optional platform override')
     assert.ok(!indexSrc.includes("browser: Browsers.ubuntu('Chrome')"), 'old Ubuntu browser must not remain')
 
     const baileysLib = path.join(ROOT, 'node_modules', '@whiskeysockets', 'baileys', 'lib')
@@ -870,7 +882,17 @@ async function main() {
     assert.ok(validateSrc.includes('PECADO PATCH (android-companion-reg)'), 'installed Android registration patch missing')
     const socketSrc = fs.readFileSync(socketPath, 'utf8')
     assert.ok(socketSrc.includes('PECADO PATCH (android-companion-pairing)'), 'installed Android pairing patch missing')
-    assert.ok(socketSrc.includes('${browser[0]} (${browser[1]})'), 'installed pairing display must be Browser (OS) for Android')
+    assert.ok(socketSrc.includes('PECADO PATCH (android-companion-pairing-business)'), 'installed Business pairing display patch missing')
+    assert.ok(socketSrc.includes("includes('androidbusiness') ? 'Android' : browser[1]"), 'Business display must normalize to Chrome (Android)')
+    assert.ok(socketSrc.includes("content: '0'"), 'pairing nonce must be canonical 0')
+    assert.ok(socketSrc.includes('await connectionReady;'), 'requestPairingCode must await Noise readiness')
+    assert.ok(socketSrc.includes('await noise.finishInit();'), 'Noise finishInit must be awaited')
+    assert.ok(validateSrc.includes('PECADO PATCH (pair-lid)'), 'installed pair-lid patch missing')
+    assert.ok(validateSrc.includes('const lid = deviceNode.attrs.lid;'), 'pair-success LID must be read')
+    assert.ok(validateSrc.includes('createSignalIdentity(lid || jid, accountSignatureKey)'), 'Signal identity must use LID with PN fallback')
+    assert.ok(validateSrc.includes('me: { id: jid, name: bizName, lid }'), 'creds.me.lid must be persisted')
+    assert.ok(validateSrc.includes('PECADO PATCH (android-companion-ua-business)'), 'installed Business UserAgent patch missing')
+    assert.ok(validateSrc.includes('proto.ClientPayload.UserAgent.Platform.SMB_ANDROID'), 'installed UserAgent must map Business to SMB_ANDROID')
 
     const { pathToFileURL } = require('url')
     const validate = await import(pathToFileURL(validatePath).href)
@@ -884,6 +906,9 @@ async function main() {
     const login = validate.generateLoginNode('628123456789:4@s.whatsapp.net', config)
     assert.strictEqual(login.userAgent.platform, proto.ClientPayload.UserAgent.Platform.ANDROID)
     assert.strictEqual(login.userAgent.device, 'Android')
+    assert.strictEqual(login.passive, true, 'login payload must be passive like WA 7.x')
+    assert.strictEqual(login.pull, true, 'login payload must keep pull=true')
+    assert.strictEqual(login.lidDbMigrated, false, 'login payload must set lidDbMigrated=false')
     assert.ok(!login.webInfo, 'Android login payload must omit webInfo')
     const reg = validate.generateRegistrationNode({
       registrationId: 1,
@@ -897,6 +922,73 @@ async function main() {
     assert.strictEqual(props.version.primary, 10)
     assert.strictEqual(props.version.secondary, 15)
     assert.strictEqual(props.version.tertiary, 7)
+
+    const businessConfig = { ...config, browser: ['Chrome', 'AndroidBusiness', '15'] }
+    const businessLogin = validate.generateLoginNode('628123456789:4@s.whatsapp.net', businessConfig)
+    assert.strictEqual(businessLogin.userAgent.platform, proto.ClientPayload.UserAgent.Platform.SMB_ANDROID)
+    assert.strictEqual(businessLogin.userAgent.device, 'Android')
+    assert.strictEqual(businessLogin.passive, true)
+    assert.strictEqual(businessLogin.lidDbMigrated, false)
+    assert.ok(businessLogin.webInfo, 'Business login payload must keep webInfo')
+    const businessReg = validate.generateRegistrationNode({
+      registrationId: 1,
+      signedPreKey: { keyId: 1, keyPair: { public: Buffer.alloc(32) }, signature: Buffer.alloc(64) },
+      signedIdentityKey: { public: Buffer.alloc(32) }
+    }, businessConfig)
+    assert.strictEqual(businessReg.userAgent.platform, proto.ClientPayload.UserAgent.Platform.SMB_ANDROID)
+    assert.ok(businessReg.webInfo, 'Business registration payload must keep webInfo')
+    const businessProps = proto.DeviceProps.decode(businessReg.devicePairingData.deviceProps)
+    assert.strictEqual(businessProps.platformType, proto.DeviceProps.PlatformType.ANDROID_PHONE)
+    assert.strictEqual(businessProps.version.primary, 10)
+    assert.strictEqual(businessProps.version.secondary, 15)
+    assert.strictEqual(businessProps.version.tertiary, 7)
+  })
+
+  await test('pairing platform selection supports Business, env overrides and linked creds', () => {
+    const pp = require('../lib/pairing-platform.js')
+    assert.strictEqual(pp.normalizePairingPlatform('business'), 'business')
+    assert.strictEqual(pp.normalizePairingPlatform('SMB_ANDROID'), 'business')
+    assert.strictEqual(pp.normalizePairingPlatform('personal'), 'personal')
+    assert.strictEqual(pp.normalizePairingPlatform('android'), 'personal')
+    assert.strictEqual(pp.normalizePairingPlatform('nonsense'), null)
+    assert.strictEqual(pp.platformFromCreds({ platform: 'smba' }), 'business')
+    assert.strictEqual(pp.platformFromCreds({ platform: 'smbi' }), 'business')
+    assert.strictEqual(pp.platformFromCreds({ platform: 'android' }), 'personal')
+    assert.strictEqual(pp.platformFromCreds({ platform: 'web' }), null)
+
+    assert.strictEqual(pp.resolvePairingPlatform('628111', { platform: 'business', env: {} }), 'business')
+    assert.strictEqual(pp.resolvePairingPlatform('628111', { env: { PAIRING_PLATFORM: 'business' } }), 'business')
+    assert.strictEqual(pp.resolvePairingPlatform('628111', {
+      env: { PAIRING_PLATFORM_MAP: JSON.stringify({ 628111: 'business' }) }
+    }), 'business')
+    assert.strictEqual(pp.resolvePairingPlatform('628222', {
+      env: { PAIRING_PLATFORM_628222: 'business' }
+    }), 'business')
+    assert.strictEqual(pp.resolvePairingPlatform('628111', {
+      creds: { platform: 'smba' },
+      env: {}
+    }), 'business')
+    assert.strictEqual(pp.resolvePairingPlatform('628111', {
+      creds: { platform: 'smba' },
+      env: { PAIRING_PLATFORM: 'personal' }
+    }), 'personal', 'explicit env must override stale creds')
+    assert.strictEqual(pp.resolvePairingPlatform('628111', {
+      quarantinedPlatform: 'smbi',
+      env: {}
+    }), 'business')
+    assert.strictEqual(pp.resolvePairingPlatform('628222', { env: {} }), 'personal')
+
+    assert.strictEqual(pp.resolveSessionPlatform('628111', { platform: 'business' }, { platform: 'android' }, {}), 'business')
+    assert.strictEqual(pp.resolveSessionPlatform('628111', {}, { platform: 'smba' }, { PAIRING_PLATFORM: 'personal' }), 'business')
+    assert.strictEqual(pp.resolveSessionPlatform('628111', {}, null, { PAIRING_PLATFORM: 'personal' }), 'personal')
+    assert.deepStrictEqual(
+      pp.browsersForPlatform('business', { androidPhone: () => ['Chrome', 'Android', '15'] }),
+      ['Chrome', 'AndroidBusiness', '15']
+    )
+    assert.deepStrictEqual(
+      pp.browsersForPlatform('personal', { androidPhone: () => ['Chrome', 'Android', '15'] }),
+      ['Chrome', 'Android', '15']
+    )
   })
   await test('offline reconnect messages are processed while stale backlog stays dropped', () => {
     const src = read('index.js')
